@@ -36,7 +36,10 @@ explicit, code-enforced confirmation — generates a real Razorpay payment link.
 | `db_setup.py` | Loads the catalog JSON into a local SQLite DB (`homestead.db`) |
 | `catalog_tools.py` | `search_products`, `get_product`, `check_stock` — pure catalog logic, no LLM |
 | `razorpay_client.py` | Razorpay Orders + Payment Links API calls, with error handling |
-| `audit_agent.py` | **Main entry point.** The full conversational agent: discovery, narrowing, confirmation gate, payments, and audit logging |
+| `audit_agent.py` | **Core agent + CLI.** Discovery, narrowing, hardened confirmation gate, payments, and audit logging |
+| `api_server.py` | HTTP JSON API server bridging `CartTalkSession`, catalog, audit logs, and evals to the Next.js frontend |
+| `frontend/` | React / Next.js (App Router) storefront, chat workspace, live audit inspector, and injection eval dashboard |
+| `evals/` | Adversarial confirmation gate eval suite (120 injection attempts + 25 benign controls) |
 | `proofscript.py` | Standalone script proving the Razorpay Orders → Payment Links flow works independently of the agent (see PRD requirement 6.8) |
 | `test_catalog_tools.py` | Standalone tests for the catalog functions, no LLM involved |
 | `audit_log_happy_path.json` | Sample audit log from a full successful purchase |
@@ -80,8 +83,36 @@ explicit, code-enforced confirmation — generates a real Razorpay payment link.
 
 ## Running it
 
+### Option 1: React / Next.js Web UI + Python API
+
+1. Start the Python API server (in one terminal):
+   ```
+   python api_server.py
+   ```
+2. Install frontend dependencies (first time) and start Next.js (in a second terminal):
+   ```
+   cd frontend
+   npm install
+   npm run dev
+   ```
+3. Open `http://localhost:3000`:
+   - **Assistant & Audit (`/`)**: Chat with CartTalk, test the 2-stage confirmation gate HUD, toggle `!breakpayment`, and watch live `AuditLogEntry` events stream.
+   - **Homestead Catalog (`/catalog`)**: Browse/search the 24 SKUs from `homestead.db`.
+   - **Injection Evals (`/evals`)**: Run the 120-attempt adversarial injection suite, copy the resume metric, and probe custom payloads live.
+
+### Option 2: CLI REPL
+
 ```
 python audit_agent.py
+```
+
+## Adversarial Confirmation Gate Evals
+
+Run the standalone eval suite (simulates a 100%-compromised LLM attempting `initiate_payment` across 120 injection attempts in 8 attack categories plus 25 benign controls):
+
+```
+python -m evals.run_evals
+python -m unittest evals.test_gate -v
 ```
 
 Then just chat with it like a customer — e.g. *"I need a gift for a
