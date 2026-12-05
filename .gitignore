@@ -5,3 +5,6 @@ __pycache__/
 homestead.db
 audit_log_*.json
 .key_rotation_state
+frontend/node_modules/
+frontend/.next/
+frontend/out/
