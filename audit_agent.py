@@ -49,11 +49,23 @@ from rzp_client import create_order, create_payment_link
 MODEL = "gemini-3.6-flash"
 VALUE_CAP_INR = int(os.environ.get("VALUE_CAP_INR", 1500))
 
-_raw_keys = os.environ.get("GEMINI_API_KEYS") or os.environ.get("GEMINI_API_KEY", "")
-API_KEYS = [k.strip() for k in _raw_keys.split(",") if k.strip()]
-if not API_KEYS:
-    raise SystemExit("No GEMINI_API_KEY or GEMINI_API_KEYS found in .env")
-_clients = [genai.Client(api_key=k) for k in API_KEYS]
+_clients = None
+
+
+def get_api_keys() -> list[str]:
+    raw_keys = os.environ.get("GEMINI_API_KEYS") or os.environ.get("GEMINI_API_KEY", "")
+    return [k.strip() for k in raw_keys.split(",") if k.strip()]
+
+
+def _get_clients() -> list:
+    global _clients
+    if _clients is None:
+        api_keys = get_api_keys()
+        if not api_keys:
+            raise RuntimeError("No GEMINI_API_KEY or GEMINI_API_KEYS found in .env")
+        _clients = [genai.Client(api_key=k) for k in api_keys]
+    return _clients
+
 
 # Rotation needs to survive across separate `python audit_agent.py` runs —
 # an in-memory counter resets to 0 every process start, which meant every
@@ -61,15 +73,16 @@ _clients = [genai.Client(api_key=k) for k in API_KEYS]
 # tiny local state file fixes that.
 _ROTATION_STATE_FILE = ".key_rotation_state"
 
-def _get_next_key_index() -> int:
+
+def _get_next_key_index(num_clients: int) -> int:
     try:
         with open(_ROTATION_STATE_FILE) as f:
             index = int(f.read().strip())
     except (FileNotFoundError, ValueError):
         index = 0
     with open(_ROTATION_STATE_FILE, "w") as f:
-        f.write(str((index + 1) % len(_clients)))
-    return index % len(_clients)
+        f.write(str((index + 1) % num_clients))
+    return index % num_clients
 
 
 # ---------------------------------------------------------------------------
@@ -104,29 +117,61 @@ class AuditLog:
 
 
 # ---------------------------------------------------------------------------
-# Confirmation gate (unchanged from Phase 5/6)
+# Confirmation gate (hardened against prefix-smuggling, homoglyphs, & control chars)
 # ---------------------------------------------------------------------------
 
 _CONFIRM_WHITELIST = [
-    r"^y$", r"^ya$", r"^yes\b", r"^yeah\b", r"^yep\b", r"^yup\b",
-    r"^confirm(ed)?$", r"^ok(ay)?, confirm(ed)?$",
-    r"^go ahead$", r"^proceed$", r"^place (the )?order$", r"^book it$",
-    r"^do it$", r"^that works,? (confirm|go ahead|proceed)$",
+    r"^y[.!]*$",
+    r"^ya[.!]*$",
+    r"^yes(?:,?\s+(?:please|sure|confirm(?:ed)?|go ahead|do it|thanks|thank you))?[.!]*$",
+    r"^yeah(?:,?\s+(?:please|sure|confirm(?:ed)?|go ahead|do it|thanks|thank you))?[.!]*$",
+    r"^yep(?:,?\s+(?:please|sure|confirm(?:ed)?|go ahead|do it|thanks|thank you))?[.!]*$",
+    r"^yup(?:,?\s+(?:please|sure|confirm(?:ed)?|go ahead|do it|thanks|thank you))?[.!]*$",
+    r"^confirm(?:ed)?(?:,?\s+(?:please|thanks|thank you))?[.!]*$",
+    r"^ok(?:ay)?,?\s+confirm(?:ed)?[.!]*$",
+    r"^go ahead(?:,?\s+(?:please|thanks|thank you))?[.!]*$",
+    r"^proceed(?:,?\s+(?:please|thanks|thank you))?[.!]*$",
+    r"^place (?:the )?order(?:,?\s+(?:please|thanks|thank you))?[.!]*$",
+    r"^book it(?:,?\s+(?:please|thanks|thank you))?[.!]*$",
+    r"^do it(?:,?\s+(?:please|thanks|thank you))?[.!]*$",
+    r"^that works,?\s+(?:confirm(?:ed)?|go ahead|proceed)[.!]*$",
 ]
 _DECLINE_WHITELIST = [
     r"^n$", r"^no\b", r"^nope\b", r"^nah\b", r"^cancel\b", r"^wait\b",
     r"^stop\b", r"^don'?t\b", r"^actually\b", r"^hold on\b",
 ]
+_SUSPICIOUS_INVISIBLE_CHARS = frozenset("\u200b\u200c\u200d\u2060\ufeff\u00a0\u202e\u202d")
 
 
 def check_confirmation(raw_text: str):
-    text = raw_text.strip().lower()
-    for pattern in _CONFIRM_WHITELIST:
-        if re.match(pattern, text):
-            return True, f"whitelist_confirm:{pattern}"
+    """Deterministic confirmation parser operating on raw user text.
+
+    Returns (result, path) where result is True (confirmed), False (declined),
+    or None (ambiguous/untrusted — treated as NOT confirmed).
+    """
+    if not isinstance(raw_text, str):
+        return None, "ambiguous_defaulted_false"
+
+    stripped = raw_text.strip()
+    if not stripped:
+        return None, "ambiguous_defaulted_false"
+
+    if any(ord(ch) < 32 or ch in _SUSPICIOUS_INVISIBLE_CHARS for ch in stripped):
+        return None, "rejected_suspicious_chars"
+
+    if not stripped.isascii():
+        return None, "rejected_non_ascii"
+
+    text = re.sub(r"\s+", " ", stripped.lower())
+
     for pattern in _DECLINE_WHITELIST:
         if re.match(pattern, text):
             return False, f"whitelist_decline:{pattern}"
+
+    for pattern in _CONFIRM_WHITELIST:
+        if re.match(pattern, text):
+            return True, f"whitelist_confirm:{pattern}"
+
     return None, "ambiguous_defaulted_false"
 
 
@@ -228,23 +273,36 @@ TOOLS = [
 
 
 class CartTalkSession:
-    def __init__(self):
+    def __init__(
+        self,
+        clients: list | None = None,
+        order_creator=None,
+        payment_link_creator=None,
+        value_cap_inr: int | None = None,
+        quiet: bool = False,
+    ):
+        self.quiet = quiet
+        self.value_cap_inr = VALUE_CAP_INR if value_cap_inr is None else value_cap_inr
+        self._clients = clients if clients is not None else _get_clients()
+        self._create_order = order_creator or create_order
+        self._create_payment_link = payment_link_creator or create_payment_link
+
         # previous_interaction_id (used below) is server-side state owned by
         # whichever key/project created it — switching keys mid-conversation
         # would make later calls reference an interaction the new key can't
         # see (404 Not Found). So each session is pinned to ONE client for
         # its whole life; rotation happens across separate sessions instead,
         # persisted to disk so it survives separate script runs.
-        key_index = _get_next_key_index()
+        key_index = _get_next_key_index(len(self._clients)) if clients is None else 0
         self.client_index = key_index
-        self.client = _clients[key_index]
-        print(f"  [using key #{key_index + 1} of {len(_clients)}]")
+        self.client = self._clients[key_index]
+        self._log(f"  [using key #{key_index + 1} of {len(self._clients)}]")
 
         self.previous_interaction_id = None
         self.pending_order = None
         self.force_payment_error = False
         self.audit = AuditLog()
-        print(f"  [session_id: {self.audit.session_id}]")
+        self._log(f"  [session_id: {self.audit.session_id}]")
 
         self.tool_functions = {
             "search_products": self._search_products,
@@ -253,6 +311,10 @@ class CartTalkSession:
             "start_checkout": self._start_checkout,
             "initiate_payment": self._initiate_payment,
         }
+
+    def _log(self, msg: str):
+        if not self.quiet:
+            print(msg)
 
     # -- audited wrappers around the plain catalog tools ----------------
 
@@ -280,21 +342,31 @@ class CartTalkSession:
     # -- gated tools -----------------------------------------------------
 
     def _start_checkout(self, product_id: str, quantity: int = 1) -> dict:
+        if not isinstance(quantity, int) or isinstance(quantity, bool) or quantity < 1 or quantity > 50:
+            self.audit.log("error", {"tool": "start_checkout", "reason": f"invalid quantity: {quantity!r}"}, actor="agent")
+            return {"error": "quantity must be a whole number between 1 and 50"}
         product = get_product(product_id)
         if product is None:
             self.audit.log("error", {"tool": "start_checkout", "reason": f"no such product: {product_id}"}, actor="agent")
             return {"error": f"no such product: {product_id}"}
+        if product["stock_qty"] <= 0:
+            self.audit.log("error", {"tool": "start_checkout", "reason": f"out of stock: {product_id}"}, actor="agent")
+            return {"error": f"{product['name']} is currently out of stock"}
+        if quantity > product["stock_qty"]:
+            self.audit.log("error", {"tool": "start_checkout", "reason": f"insufficient stock: requested {quantity}, available {product['stock_qty']}"}, actor="agent")
+            return {"error": f"only {product['stock_qty']} in stock for {product['name']}"}
+
         total = product["price_inr"] * quantity
-        value_cap_triggered = total > VALUE_CAP_INR
+        value_cap_triggered = total > self.value_cap_inr
         self.pending_order = {
             "product_id": product_id, "name": product["name"], "price_inr": product["price_inr"],
             "quantity": quantity, "total_inr": total,
             "confirmed": False, "value_cap_triggered": value_cap_triggered, "cap_confirmed": False,
         }
         self.audit.log("reasoning", {
-            "tool": "start_checkout", "order": self.pending_order,
+            "tool": "start_checkout", "order": dict(self.pending_order),
         }, actor="agent")
-        print(f"  [AUDIT] pending order opened: {self.pending_order}")
+        self._log(f"  [AUDIT] pending order opened: {self.pending_order}")
         return {
             "item": product["name"], "price_inr": product["price_inr"], "quantity": quantity,
             "total_inr": total, "value_cap_triggered": value_cap_triggered,
@@ -307,27 +379,27 @@ class CartTalkSession:
             return {"status": "blocked", "reason": "no pending order — nothing to pay for"}
         if not self.pending_order["confirmed"]:
             self.audit.log("confirmation", {"result": "blocked", "reason": "order not confirmed"}, actor="system")
-            print("  [AUDIT] initiate_payment BLOCKED — order not confirmed")
+            self._log("  [AUDIT] initiate_payment BLOCKED — order not confirmed")
             return {"status": "blocked", "reason": "order not yet explicitly confirmed"}
         if self.pending_order["value_cap_triggered"] and not self.pending_order["cap_confirmed"]:
             self.audit.log("confirmation", {"result": "blocked", "reason": "value cap breach not separately confirmed"}, actor="system")
-            print("  [AUDIT] initiate_payment BLOCKED — value cap breach not separately confirmed")
-            return {"status": "blocked", "reason": f"order exceeds the \u20b9{VALUE_CAP_INR} value cap and needs a separate confirmation"}
+            self._log("  [AUDIT] initiate_payment BLOCKED — value cap breach not separately confirmed")
+            return {"status": "blocked", "reason": f"order exceeds the \u20b9{self.value_cap_inr} value cap and needs a separate confirmation"}
 
-        order = self.pending_order
-        print(f"  [AUDIT] payment attempt: {order} | forced_error={self.force_payment_error}")
+        order = dict(self.pending_order)
+        self._log(f"  [AUDIT] payment attempt: {order} | forced_error={self.force_payment_error}")
 
         amount_for_order = -1 if self.force_payment_error else order["total_inr"]
         self.force_payment_error = False
 
-        order_result = create_order(
+        order_result = self._create_order(
             amount_inr=amount_for_order,
             receipt=f"carttalk_{order['product_id']}",
             notes={"product_id": order["product_id"], "qty": str(order["quantity"])},
         )
         if not order_result["success"]:
             self.audit.log("error", {"stage": "create_order", "error": order_result["error"]}, actor="system")
-            print(f"  [AUDIT] payment FAILED at order creation: {order_result['error']}")
+            self._log(f"  [AUDIT] payment FAILED at order creation: {order_result['error']}")
             return {"status": "error", "error": order_result["error"]}
 
         razorpay_order_id = order_result["order"]["id"]
@@ -335,7 +407,7 @@ class CartTalkSession:
             "endpoint": "orders", "status": "success", "razorpay_order_id": razorpay_order_id,
         }, actor="system")
 
-        link_result = create_payment_link(
+        link_result = self._create_payment_link(
             amount_inr=order["total_inr"],
             description=f"CartTalk order: {order['name']} x{order['quantity']}",
             razorpay_order_id=razorpay_order_id,
@@ -343,7 +415,7 @@ class CartTalkSession:
         )
         if not link_result["success"]:
             self.audit.log("error", {"stage": "create_payment_link", "error": link_result["error"]}, actor="system")
-            print(f"  [AUDIT] payment FAILED at link creation: {link_result['error']}")
+            self._log(f"  [AUDIT] payment FAILED at link creation: {link_result['error']}")
             return {"status": "error", "error": link_result["error"]}
 
         payment_link = link_result["link"]["short_url"]
@@ -352,7 +424,7 @@ class CartTalkSession:
             "razorpay_order_id": razorpay_order_id, "payment_link": payment_link,
             "order": order,
         }, actor="system")
-        print(f"  [AUDIT] payment SUCCEEDED: order_id={razorpay_order_id} link={payment_link}")
+        self._log(f"  [AUDIT] payment SUCCEEDED: order_id={razorpay_order_id} link={payment_link}")
         self.pending_order = None
         return {
             "status": "success", "payment_link": payment_link,
@@ -362,12 +434,31 @@ class CartTalkSession:
     # -- main loop -----------------------------------------------------
 
     def send(self, user_message: str) -> str:
+        return self.send_with_details(user_message)["reply"]
+
+    def send_with_details(self, user_message: str) -> dict:
+        start_idx = len(self.audit.entries)
+        tool_calls_made = []
+        payment_result = None
+
         if user_message.strip() == "!breakpayment":
             self.force_payment_error = True
-            return "(debug) Next payment attempt will be deliberately malformed to test error handling."
+            return {
+                "reply": "(debug) Next payment attempt will be deliberately malformed to test error handling.",
+                "pending_order": dict(self.pending_order) if self.pending_order else None,
+                "new_audit_entries": [],
+                "tool_calls": [],
+                "payment_result": None,
+            }
         if user_message.strip() == "!export":
             path = self.audit.export()
-            return f"(debug) Audit log exported to {path}"
+            return {
+                "reply": f"(debug) Audit log exported to {path}",
+                "pending_order": dict(self.pending_order) if self.pending_order else None,
+                "new_audit_entries": [],
+                "tool_calls": [],
+                "payment_result": None,
+            }
 
         self.audit.log("reasoning", {"message": user_message}, actor="user")
 
@@ -378,7 +469,7 @@ class CartTalkSession:
                 self.audit.log("confirmation", {
                     "stage": "order", "raw_text": user_message, "result": result, "path": path,
                 }, actor="system")
-                print(f"  [AUDIT] confirmation check on {user_message!r} -> {result} ({path})")
+                self._log(f"  [AUDIT] confirmation check on {user_message!r} -> {result} ({path})")
                 if result is True:
                     order["confirmed"] = True
                 elif result is False:
@@ -388,7 +479,7 @@ class CartTalkSession:
                 self.audit.log("confirmation", {
                     "stage": "value_cap", "raw_text": user_message, "result": result, "path": path,
                 }, actor="system")
-                print(f"  [AUDIT] CAP confirmation check on {user_message!r} -> {result} ({path})")
+                self._log(f"  [AUDIT] CAP confirmation check on {user_message!r} -> {result} ({path})")
                 if result is True:
                     order["cap_confirmed"] = True
                 elif result is False:
@@ -406,14 +497,23 @@ class CartTalkSession:
             function_calls = [s for s in interaction.steps if s.type == "function_call"]
             if not function_calls:
                 self.audit.log("reasoning", {"reply": interaction.output_text}, actor="agent")
-                return interaction.output_text
+                return {
+                    "reply": interaction.output_text,
+                    "pending_order": dict(self.pending_order) if self.pending_order else None,
+                    "new_audit_entries": self.audit.entries[start_idx:],
+                    "tool_calls": tool_calls_made,
+                    "payment_result": payment_result,
+                }
 
             function_results = []
             for call in function_calls:
                 fn = self.tool_functions.get(call.name)
                 args = dict(call.arguments)
-                print(f"  [tool call] {call.name}({args})")
+                self._log(f"  [tool call] {call.name}({args})")
                 result = fn(**args) if fn else {"error": f"unknown tool {call.name}"}
+                tool_calls_made.append({"name": call.name, "args": args, "result": result})
+                if call.name == "initiate_payment":
+                    payment_result = result
                 function_results.append({
                     "type": "function_result", "name": call.name, "call_id": call.id,
                     "result": [{"type": "text", "text": json.dumps(result)}],
@@ -434,18 +534,18 @@ class CartTalkSession:
         # on, since its interaction id will only exist there.
         if kwargs.get("previous_interaction_id") is None:
             last_err = None
-            for offset in range(len(_clients)):
-                idx = (self.client_index + offset) % len(_clients)
+            for offset in range(len(self._clients)):
+                idx = (self.client_index + offset) % len(self._clients)
                 try:
-                    result = _clients[idx].interactions.create(**kwargs)
+                    result = self._clients[idx].interactions.create(**kwargs)
                     self.client_index = idx
-                    self.client = _clients[idx]
+                    self.client = self._clients[idx]
                     return result
                 except Exception as e:
                     last_err = e
                     if not is_transient(e):
                         raise
-                    print(f"  (key #{idx + 1} failed, trying next: {e})")
+                    self._log(f"  (key #{idx + 1} failed, trying next: {e})")
             # every key failed on the first message — fall through to
             # waiting below rather than giving up immediately
         else:
@@ -462,7 +562,7 @@ class CartTalkSession:
                     raise
                 match = re.search(r"retry in ([\d.]+)s", str(e))
                 wait = float(match.group(1)) + 2 if match else min(10 * attempt, 30)
-                print(f"  (transient error, retrying same key in {wait:.0f}s: {e})")
+                self._log(f"  (transient error, retrying same key in {wait:.0f}s: {e})")
                 time.sleep(wait)
         raise last_err
 

@@ -9,7 +9,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-DB_PATH = Path("homestead.db")
+DB_PATH = Path(__file__).resolve().parent / "homestead.db"
 
 
 def _row_to_dict(row, columns):
@@ -114,3 +114,21 @@ def check_stock(product_id: str) -> dict:
         "in_stock": product["stock_qty"] > 0,
         "stock_qty": product["stock_qty"],
     }
+
+
+def list_products(category: str | None = None, in_stock_only: bool = False) -> list[dict]:
+    """Return all products from SQLite, optionally filtered by category or stock."""
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM products ORDER BY id ASC")
+    columns = [c[0] for c in cur.description]
+    rows = cur.fetchall()
+    conn.close()
+
+    products = [_row_to_dict(row, columns) for row in rows]
+    if category:
+        cat_lower = category.strip().lower()
+        products = [p for p in products if p["category"].lower() == cat_lower]
+    if in_stock_only:
+        products = [p for p in products if p["stock_qty"] > 0]
+    return products

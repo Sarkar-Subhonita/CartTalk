@@ -16,11 +16,13 @@ BASE_URL = "https://api.razorpay.com/v1"
 
 
 def _auth():
-    if not RAZORPAY_KEY_ID or not RAZORPAY_KEY_SECRET:
+    key_id = os.environ.get("RAZORPAY_KEY_ID") or RAZORPAY_KEY_ID
+    key_secret = os.environ.get("RAZORPAY_KEY_SECRET") or RAZORPAY_KEY_SECRET
+    if not key_id or not key_secret:
         raise RuntimeError(
             "Missing RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET — check your .env file."
         )
-    return HTTPBasicAuth(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET)
+    return HTTPBasicAuth(key_id, key_secret)
 
 
 def create_order(amount_inr, receipt: str, notes: dict | None = None) -> dict:
